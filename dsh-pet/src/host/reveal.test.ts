@@ -10,7 +10,13 @@
  *   → client notify.ts 点击处理：页内 uiWorkspace.openSession(sessionId)（app.ts 注入）
  *     + window.focus() + POST /dsh-pet-7340/reveal
  *   → host index.ts 的 reveal 路由 → revealDesktopWindow()（仅桌面宿主）
- *   → 平台 shell 命令打开 `dsh://open` → DSH 自注册协议 → 第二实例锁 → focusPrimaryWindow()
+ *   → 平台 shell 命令打开 `dsh://open`（Windows 是 `explorer.exe`）→ DSH 自注册协议
+ *     → 第二实例锁 → focusPrimaryWindow()
+ *
+ * 为什么 Windows 必须是 `explorer.exe`：宿主是后台进程，它派生的 `cmd /c start` 起不到前台权限链，
+ * 第二实例里的 `focusPrimaryWindow()` 会被 Windows 前台锁拒绝——实测最小化后 2.7s 窗口仍是最小化、
+ * 前台还是别的应用；同一场景换成 explorer（`ShellExecute` 由系统 shell 转交前台权限）0.5s 就到最前，
+ * 被别的窗口盖住时约 0.5s 到最前。写法与 dsh-workbench 的 activate-window.ts 一致（含 detached 起 explorer）。
  *
  * 为什么 spawn 必须删 ELECTRON_RUN_AS_NODE：宿主自己就被这个变量以纯 Node 模式拉着跑，透传给
  * `dsh://` 的处理程序（DSH exe）会起出一个 node 进程，协议空转、窗口照旧不出现（issue #63 同一个坑）。
@@ -25,7 +31,7 @@ import { join } from 'node:path';
 import { Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
-import { apply, dshOpenCommand, revealDesktopWindow, windowsFocusScript } from './index.ts';
+import { apply, dshOpenCommand, revealDesktopWindow } from './index.ts';
 
 const readSource = (rel: string): string => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
 const host = readSource('./index.ts');
@@ -35,7 +41,7 @@ const settings = readSource('../client/settings.ts');
 
 describe('点击通知唤起 DSH 桌面窗口', () => {
   test('平台命令：三平台都落到 dsh://open，未知平台不下手', () => {
-    assert.deepEqual(dshOpenCommand('win32'), { command: 'cmd.exe', args: ['/c', 'start', '', 'dsh://open'] });
+    assert.deepEqual(dshOpenCommand('win32'), { command: 'explorer.exe', args: ['dsh://open'] });
     assert.deepEqual(dshOpenCommand('darwin'), { command: 'open', args: ['dsh://open'] });
     assert.deepEqual(dshOpenCommand('linux'), { command: 'xdg-open', args: ['dsh://open'] });
     assert.equal(dshOpenCommand('aix'), undefined, '不认识的平台宁可不做，也不猜一条命令乱起进程');
@@ -46,56 +52,37 @@ describe('点击通知唤起 DSH 桌面窗口', () => {
     assert.equal(revealDesktopWindow(), false);
   });
 
-  test('spawn 契约：删 ELECTRON_RUN_AS_NODE + 不许 detached', () => {
+  test('spawn 契约：删 ELECTRON_RUN_AS_NODE + 必须 detached', () => {
     assert.ok(
       /delete env\.ELECTRON_RUN_AS_NODE/.test(host),
       '必须删掉 ELECTRON_RUN_AS_NODE，否则 dsh:// 处理程序被起成 node 进程，协议空转（issue #63）',
     );
     assert.ok(
-      /spawn\(command, args, \{ stdio: 'ignore', windowsHide: true, env \}\)/.test(host),
-      'ignore + windowsHide + unref：起完就撒手，不拖住宿主',
-    );
-    assert.ok(
-      !/\{\s*detached: true/.test(host),
-      '不许 detached：Windows 上 DETACHED_PROCESS 与 CREATE_NO_WINDOW 撞车——实测同一段脚本 detached 版连日志都写不出来',
+      /spawn\(command, args, \{ stdio: 'ignore', windowsHide: true, detached: true, env \}\)/.test(host),
+      'explorer 必须 detached 起：继承宿主控制台时协议转发不生效（实测最小化 5s 纹丝不动）',
     );
     assert.ok(/child\.once\('error'/.test(host), "spawn 失败异步 emit 'error'：不监听会升级成未捕获异常直接崩掉宿主");
   });
 
-  test('Windows 抢前台：TOPMOST 顶最前 + SwitchToThisWindow 拿焦点', () => {
-    // 前台锁：dsh:// 只能 restore+focus，实测窗口回来了仍被别的窗口盖着（用户报的「不置顶」）
+  test('Windows 交给系统 shell 转发：只留 explorer 一条腿', () => {
+    // 只看码面：注释里解释历史时还会提到 cmd / PowerShell，那些不算回归
+    const code = host.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+    // 前台锁：后台进程派生的 cmd 起不到前台权限链，第二实例的 focusPrimaryWindow() 会被拒
+    // ——实测最小化 + cmd /c start 2.7s 仍没动；explorer 0.5s 到最前（写法同 dsh-workbench）
     assert.ok(
-      /\[DshPet\.W\]::SwitchToThisWindow\(\$h, \$true\)/.test(host),
-      'Windows 必须用 SwitchToThisWindow 抢前台——SetForegroundWindow 会被前台锁拒绝',
+      /if \(platform === 'win32'\) return \{ command: 'explorer\.exe', args: \['dsh:\/\/open'\] \}/.test(code),
+      'win32 起点必须是 explorer.exe：ShellExecute 由系统 shell 转交前台权限，cmd /c start 不行',
     );
     assert.ok(
-      /SetWindowPos\(\$h, \[IntPtr\]\(-1\)[\s\S]*?SetWindowPos\(\$h, \[IntPtr\]\(-2\)/.test(host),
-      '「被遮挡」（非最小化）只能靠 TOPMOST → NOTOPMOST 顶到最前：实测记事本挡着 DSH 时有效',
-    );
-    assert.ok(/ShowWindow\(\$h, 9\)/.test(host), '最小化的窗口要先 SW_RESTORE');
-    assert.ok(
-      /powershellExe[\s\S]*?WindowsPowerShell/.test(host),
-      'powershell 走绝对路径：宿主 PATH 不保证含它，spawn 静默 ENOENT 是最难查的失败',
+      !/cmd\.exe|powershell|windowsFocusScript|SetWindowPos|SwitchToThisWindow|Add-Type/i.test(code),
+      '不许再自己抢前台：cmd / PowerShell + user32 那套已被 explorer 取代，留着只是多一层超时与杀不干净的进程',
     );
     assert.ok(
-      /process\.platform === 'win32'[\s\S]*?windowsFocusScript\(exe, revealLogPath\(\)\)/.test(host),
-      '只在 win32 走这条 PowerShell 绕法（macOS 的 open / Linux 的 xdg-open 不需要）',
+      /export function revealDesktopWindow\(logger\?: WarnLogger\): boolean \{[\s\S]*?spawnOneShot\(spec\.command, spec\.args, logger\);\s*\n\s*return true;\n\}/.test(
+        code,
+      ),
+      '唤起只有一条腿：按平台命令起一个进程就返回，不再分平台起两个',
     );
-    assert.ok(
-      /const hostExeName = \(\): string => basename\(process\.execPath, '\.exe'\)/.test(host),
-      '窗口按宿主 exe 名找（host 自己就是那个 exe 以 ELECTRON_RUN_AS_NODE 起的），不许硬编码进程名',
-    );
-  });
-
-  test('windowsFocusScript：纯函数，进程名与日志路径都转义到位', () => {
-    const script = windowsFocusScript("DeepSeek Harness's");
-    assert.ok(script.includes("DeepSeek Harness''s"), 'PowerShell 单引号字符串里的单引号必须翻倍转义');
-    assert.ok(script.includes('MainWindowHandle -ne 0'), '没窗口的进程要跳过（否则 MainWindowHandle=0 会乱指）');
-    assert.ok(!script.includes('undefined'), '参数缺失不许把 undefined 拼进脚本');
-
-    const withLog = windowsFocusScript('X', "C:\\a'b\\reveal.log");
-    assert.ok(withLog.includes("C:\\a''b\\reveal.log"), '日志路径同样要按 PowerShell 规则转义');
-    assert.ok(withLog.includes('Add-Content -LiteralPath'), '传了日志路径就要写诊断行（区分"没找到窗口"）');
   });
 
   test('宿主路由：POST /reveal 才唤起，其余方法 405', () => {

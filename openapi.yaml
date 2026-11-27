@@ -1809,7 +1809,10 @@ paths:
 
         实现走 DSH 桌面端自注册的 `dsh://` 协议（第二实例锁 → `focusPrimaryWindow()`：
         `isMinimized() → restore()` + `show()` + `focus()`），与桌面 Helper 右键
-        「打开 DeepSeek Harness」是同一条路。
+        「打开 DeepSeek Harness」是同一条路。**Windows 上用 `explorer.exe` 转发这条协议**，
+        而不是 `cmd /c start`：宿主是后台进程，派生的 `cmd` 拿不到前台权限链，第二实例里的
+        `focusPrimaryWindow()` 会被 Windows 前台锁拒绝（实测最小化后 2.7s 窗口仍没动）；交给系统
+        shell 的 `ShellExecute` 转交后，最小化与被遮挡两种场景都是 0.5s 左右到最前。
 
         宿主不是桌面应用（`dsh web` / 独立模式）时是 **no-op**：回 `{"revealed": false}` 而不是错误——
         浏览器宿主本来就会自己把标签页/窗口带到前台。

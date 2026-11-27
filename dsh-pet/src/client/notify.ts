@@ -127,9 +127,10 @@ function openSessionInPage(sessionId: string): void {
  *   1. `uiWorkspace.openSession(sessionId)`：**页内**切到那条会话。必须先做——它只是前端状态，
  *      窗口还在后台也能切，等窗口到前台时用户看到的就是目标会话，不会先闪一下旧会话；
  *   2. `window.focus()`：浏览器宿主下由浏览器把标签页/窗口带到前台（通知点击自带 user activation）；
- *   3. `POST /reveal`：桌面宿主（DSH 桌面应用）下的 `window.focus()` 只能聚焦页面，恢复不了**最小化**的
- *      Electron 宿主窗口（实测：点了通知什么也不发生）——这一层只能由宿主动手，走 DSH 自注册的
- *      `dsh://` 协议唤起主窗口（宿主非桌面应用时是 no-op，浏览器宿主不会因此多出任何行为）。
+ *   3. `POST /reveal`：桌面宿主（DSH 桌面应用）下的 `window.focus()` 只能聚焦页面，恢复不了**最小化**
+ *      的 Electron 宿主窗口（实测：点了通知什么也不发生）——这一层只能由宿主动手：宿主经系统 shell
+ *      打开 DSH 自注册的 `dsh://` 协议，桌面端据此 restore + 前置主窗口（Windows 上由 `explorer.exe`
+ *      转发，`cmd /c start` 拿不到前台权限）。宿主非桌面应用时是 no-op，浏览器宿主不会因此多出任何行为。
  *
  * `sessionId` 缺失（旧版宿主 / 拿不到会话位置的 agent/error 通知）时跳过第 1 步，其余照旧。
  */
